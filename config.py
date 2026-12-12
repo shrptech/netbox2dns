@@ -126,7 +126,7 @@ def _forward_zones(raw: dict) -> Tuple[ForwardZone, ...]:
         if not isinstance(entry, dict) or set(map(str, entry)) != {"name", "provider"}:
             raise ConfigError(f"each forward_zones entry needs exactly 'name' and 'provider', got {entry!r}")
         name = normalize_name(str(entry["name"]))
-        if name is None or name.endswith(REVERSE_SUFFIXES):
+        if name is None or name.endswith(REVERSE_SUFFIXES) or name in ("in-addr.arpa.", "ip6.arpa."):
             raise ConfigError(f"forward_zones: {entry['name']!r} is not a valid forward zone name")
         provider = str(entry["provider"]).lower()
         if provider not in PROVIDERS:

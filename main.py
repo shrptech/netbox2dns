@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import urlparse
 
 import pynetbox
 import requests
@@ -45,6 +46,10 @@ DEFAULT_CONFIG = Path(__file__).resolve().parent / "config.yaml"
 DEFAULT_ENV_FILE = Path(__file__).resolve().parent / ".env"
 HTTP_TIMEOUT = 30
 API_ERRORS = (PowerDNSError, CloudflareError, requests.RequestException, pynetbox.RequestError)
+# While reading, a NetBox maintenance page (ContentError) or an unparsable
+# address (ValueError) must also end the run cleanly; nothing has been written.
+READ_ERRORS = API_ERRORS + (pynetbox.ContentError, ValueError)
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 @dataclass
@@ -59,13 +64,15 @@ class Options:
 def run(cfg: Config, nb: pynetbox.api, pdns: PowerDNS, opts: Options, cf: Optional[Cloudflare] = None) -> int:
     do_ptr = opts.only in (None, "ptr")
     do_forward = opts.only in (None, "forward") and bool(cfg.forward_zones)
+    if opts.only == "forward" and not cfg.forward_zones:
+        log.warning("--only forward given, but no forward_zones are configured; nothing to do")
     max_deletes = cfg.max_deletes if opts.max_deletes is None else opts.max_deletes
     max_replaces = cfg.max_replaces if opts.max_replaces is None else opts.max_replaces
 
     try:
         pdns_zones = {z["name"].lower(): z for z in pdns.list_zones()}
         addresses = fetch_addresses(cfg, nb)
-    except API_ERRORS as exc:
+    except READ_ERRORS as exc:
         log.error("could not read from NetBox or PowerDNS: %s", exc)
         return 1
 
@@ -92,7 +99,7 @@ def run(cfg: Config, nb: pynetbox.api, pdns: PowerDNS, opts: Options, cf: Option
         plans += ptr_plans
         failed |= ptr_failed
     if do_forward:
-        fwd_plans, fwd_failed = plan_forward(cfg, pdns, pdns_zones, cf, resolved, API_ERRORS)
+        fwd_plans, fwd_failed = plan_forward(cfg, pdns, pdns_zones, cf, resolved, held_ips, API_ERRORS)
         plans += fwd_plans
         failed |= fwd_failed
 
@@ -147,8 +154,15 @@ class TimeoutSession(requests.Session):
 def require_env(name: str) -> str:
     value = os.environ.get(name)
     if not value:
-        sys.exit(f"Missing required environment variable {name}")
+        raise ConfigError(f"missing required environment variable {name}")
     return value
+
+
+def warn_plain_http(cfg: Config) -> None:
+    for key, url in (("netbox_url", cfg.netbox_url), ("pdns_url", cfg.pdns_url)):
+        parsed = urlparse(url)
+        if parsed.scheme == "http" and parsed.hostname not in LOOPBACK_HOSTS:
+            log.warning("%s uses plain http to %s; the API token is sent unencrypted", key, parsed.hostname)
 
 
 def non_negative_int(text: str) -> int:
@@ -179,8 +193,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
@@ -200,12 +214,17 @@ def main() -> int:
             return 2
         log.debug("loaded %d variables from %s", added, env_file)
 
-    nb = pynetbox.api(cfg.netbox_url, token=require_env("NETBOX_TOKEN"))
+    warn_plain_http(cfg)
+    try:
+        nb = pynetbox.api(cfg.netbox_url, token=require_env("NETBOX_TOKEN"))
+        pdns = PowerDNS(cfg.pdns_url, require_env("PDNS_API_KEY"), timeout=HTTP_TIMEOUT)
+        cf = None
+        if args.only != "ptr" and cfg.uses_provider("cloudflare"):
+            cf = Cloudflare(require_env("CLOUDFLARE_API_TOKEN"), timeout=HTTP_TIMEOUT)
+    except ConfigError as exc:
+        log.error("%s", exc)
+        return 2
     nb.http_session = TimeoutSession()
-    pdns = PowerDNS(cfg.pdns_url, require_env("PDNS_API_KEY"), timeout=HTTP_TIMEOUT)
-    cf = None
-    if args.only != "ptr" and cfg.uses_provider("cloudflare"):
-        cf = Cloudflare(require_env("CLOUDFLARE_API_TOKEN"), timeout=HTTP_TIMEOUT)
     opts = Options(
         dry_run=args.dry_run,
         only=args.only,

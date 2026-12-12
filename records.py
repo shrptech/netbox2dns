@@ -34,6 +34,8 @@ class Change:
     rtype: str
     old: Values = ()
     new: Values = ()
+    old_ttl: Optional[int] = None  # -1 means the existing records have mixed TTLs
+    ttl: Optional[int] = None
 
     @property
     def key(self) -> Key:
@@ -43,9 +45,13 @@ class Change:
         old, new = ", ".join(self.old), ", ".join(self.new)
         if self.action == "create":
             return f"create {self.name} {self.rtype} {new}"
-        if self.action == "replace":
-            return f"replace {self.name} {self.rtype}: {old} -> {new}"
-        return f"delete {self.name} {self.rtype} (was {old})"
+        if self.action == "delete":
+            return f"delete {self.name} {self.rtype} (was {old})"
+        parts = [new if self.old == self.new else f"{old} -> {new}"]
+        if self.old_ttl != self.ttl:
+            old_ttl = "mixed" if self.old_ttl is not None and self.old_ttl < 0 else self.old_ttl
+            parts.append(f"ttl {old_ttl} -> {self.ttl}")
+        return f"replace {self.name} {self.rtype}: {', '.join(parts)}"
 
 
 @dataclass
@@ -73,7 +79,7 @@ def diff_records(zone: str, desired: Dict[Key, Values], held: Set[Key], state: Z
         if current is None:
             changes.append(Change("create", name, rtype, new=values))
         elif current != (values, ttl):
-            changes.append(Change("replace", name, rtype, old=current[0], new=values))
+            changes.append(Change("replace", name, rtype, old=current[0], new=values, old_ttl=current[1], ttl=ttl))
     for key in sorted(state.current.keys() - desired.keys() - held):
         name, rtype = key
         if name not in state.blocked:

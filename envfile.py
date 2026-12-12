@@ -43,8 +43,14 @@ def parse_env_file(path: Path) -> Dict[str, str]:
         if not match:
             raise EnvFileError(f"{path}:{number}: expected KEY=value")
         key, value = match.groups()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
+        if value[:1] in ("'", '"'):
+            end = value.find(value[0], 1)
+            if end == -1:
+                raise EnvFileError(f"{path}:{number}: unterminated quote")
+            rest = value[end + 1 :].strip()
+            if rest and not rest.startswith("#"):
+                raise EnvFileError(f"{path}:{number}: unexpected text after the closing quote")
+            value = value[1:end]
         elif " #" in value:
             value = value.split(" #", 1)[0].rstrip()  # trailing comment on an unquoted value
         values[key] = value

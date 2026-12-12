@@ -1,46 +1,56 @@
 """A/AAAA records in forward zones hosted in PowerDNS or Cloudflare.
 
-Only record sets tagged with MARKER are ever changed or deleted. A name that
-holds a CNAME or any untagged (hand-made), proxied or disabled A/AAAA record
-is left completely alone.
+Only record sets tagged with MARKER are ever changed or deleted, and a tagged
+record is only deleted when all its addresses are inside the managed prefixes.
+A name that holds a CNAME or any untagged (hand-made), proxied or disabled
+A/AAAA record is left completely alone, and so is the zone apex.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 from collections import defaultdict
 from functools import partial
-from typing import Dict, Iterable, List, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from cloudflare_client import Cloudflare
 from config import Config
 from names import IPAddress, find_zone, normalize_ip
-from pdns import PowerDNS
-from records import Change, Desired, Key, ZonePlan, ZoneRecords, diff_records, pdns_rrsets
+from pdns import PowerDNS, is_writable
+from records import Change, Desired, Key, Values, ZonePlan, ZoneRecords, diff_records, pdns_rrsets
 
 log = logging.getLogger("netbox2dns")
 
 MARKER = "managed by netbox2dns"
 ADDRESS_TYPES = ("A", "AAAA")
-WRITABLE_ZONE_KINDS = {"native", "master", "primary"}
 
 
 def record_type(ip: IPAddress) -> str:
     return "A" if ip.version == 4 else "AAAA"
 
 
-def build_forward_desired(resolved: Dict[IPAddress, str], zone_names: Iterable[str]) -> Desired:
-    """One A/AAAA per name. A name shared by several IPs of one type is held."""
+def build_forward_desired(
+    resolved: Dict[IPAddress, str], held_ips: Dict[IPAddress, Set[str]], zone_names: Iterable[str]
+) -> Desired:
+    """One A/AAAA per name. Shared names, apex names and held IPs' names are held."""
     zone_names = list(zone_names)
+    desired = Desired()
+    for ip, names in held_ips.items():
+        desired.held.update((name, record_type(ip)) for name in names)
+
     ips_by_key: Dict[Key, Set[str]] = defaultdict(set)
     for ip, name in resolved.items():
         ips_by_key[(name, record_type(ip))].add(str(ip))
 
-    desired = Desired()
     for (name, rtype), ips in sorted(ips_by_key.items()):
         zone = find_zone(name, zone_names)
         if zone is None:
             log.debug("%s: not in any forward zone, no %s record", name, rtype)
+            continue
+        if name == zone:
+            log.warning("%s: is the zone apex, refusing to manage its %s record", name, rtype)
+            desired.held.add((name, rtype))
             continue
         if len(ips) > 1:
             log.warning("%s: shared by %s in NetBox, leaving its %s record alone", name, ", ".join(sorted(ips)), rtype)
@@ -48,6 +58,33 @@ def build_forward_desired(resolved: Dict[IPAddress, str], zone_names: Iterable[s
             continue
         desired.records[zone][(name, rtype)] = tuple(ips)
     return desired
+
+
+def protected_keys(
+    cfg: Config, state: ZoneRecords, wanted: Dict[Key, Values], held_ips: Iterable[IPAddress]
+) -> Set[Key]:
+    """Existing record sets this run must not touch even though they are tagged.
+
+    * sets pointing at an IP that is held (conflicting names in NetBox)
+    * sets that would be deleted but point outside the managed prefixes, so a
+      prefix removed from the config, or another deployment sharing the zone,
+      never loses records to this run
+    """
+    held_values = {str(ip) for ip in held_ips}
+    protected = set()
+    for key, (values, _) in state.current.items():
+        if held_values.intersection(values):
+            protected.add(key)
+        elif key not in wanted and not all(_is_managed_ip(cfg, v) for v in values):
+            protected.add(key)
+    return protected
+
+
+def _is_managed_ip(cfg: Config, value: str) -> bool:
+    try:
+        return cfg.is_managed(ipaddress.ip_address(value))
+    except ValueError:
+        return False
 
 
 # --------------------------------------------------------------------------- PowerDNS
@@ -105,21 +142,23 @@ class CloudflareZone:
         return state
 
     def apply(self, changes: List[Change], ttl: int) -> None:
-        deletes: List[str] = []
-        posts: List[dict] = []
+        """Apply `changes`; each change's deletes and creates go in the same batch request."""
+        groups = []
         for change in changes:
-            if change.action in ("replace", "delete"):
-                deletes.extend(self.record_ids[change.key])
-            for value in change.new:
-                posts.append({
+            deletes = self.record_ids[change.key] if change.action in ("replace", "delete") else []
+            posts = [
+                {
                     "name": change.name.rstrip("."),
                     "type": change.rtype,
                     "content": value,
                     "ttl": ttl,
                     "proxied": False,
                     "comment": MARKER,
-                })
-        self.cf.batch(self.zone_id, deletes, posts)
+                }
+                for value in change.new
+            ]
+            groups.append((deletes, posts))
+        self.cf.batch(self.zone_id, groups)
 
 
 # --------------------------------------------------------------------------- planning
@@ -129,12 +168,13 @@ def plan_forward(
     cfg: Config,
     pdns: PowerDNS,
     pdns_zones: Dict[str, dict],
-    cf: Cloudflare,
+    cf: Optional[Cloudflare],
     resolved: Dict[IPAddress, str],
+    held_ips: Dict[IPAddress, Set[str]],
     api_errors: tuple,
 ) -> Tuple[List[ZonePlan], bool]:
     """Plans for every configured forward zone that needs changes, and whether any zone failed."""
-    desired = build_forward_desired(resolved, [z.name for z in cfg.forward_zones])
+    desired = build_forward_desired(resolved, held_ips, [z.name for z in cfg.forward_zones])
     ttl = cfg.forward_ttl
     plans: List[ZonePlan] = []
     failed = False
@@ -147,8 +187,8 @@ def plan_forward(
                     log.error("%s: zone not found in PowerDNS", label)
                     failed = True
                     continue
-                if str(zone.get("kind", "")).lower() not in WRITABLE_ZONE_KINDS:
-                    log.error("%s: zone kind %r cannot be written here", label, zone.get("kind"))
+                if not is_writable(zone):
+                    log.error("%s: zone kind %r cannot be written", label, zone.get("kind"))
                     failed = True
                     continue
                 state = read_pdns_forward(pdns, zone)
@@ -156,6 +196,8 @@ def plan_forward(
                     zone_id, pdns_rrsets(changes, ttl, comment=MARKER)
                 )
             else:
+                if cf is None:
+                    raise RuntimeError("Cloudflare client missing for a Cloudflare zone")
                 handle = CloudflareZone(cf, fz.name)
                 state = handle.read()
                 writer = partial(handle.apply, ttl=ttl)
@@ -164,7 +206,9 @@ def plan_forward(
             failed = True
             continue
 
-        changes = diff_records(label, desired.records.get(fz.name, {}), desired.held, state, ttl)
+        wanted = desired.records.get(fz.name, {})
+        held = desired.held | protected_keys(cfg, state, wanted, held_ips)
+        changes = diff_records(label, wanted, held, state, ttl)
         if changes:
             plans.append(ZonePlan(label, changes, partial(writer, changes)))
     return plans, failed

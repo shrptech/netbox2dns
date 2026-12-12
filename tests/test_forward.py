@@ -215,7 +215,7 @@ def test_dry_run_writes_nothing_anywhere():
         ({"fallback_domain": "cust.example.org"}, "not inside any forward_zones"),
         ({"forward_zones": [{"name": "example.net", "provider": "route53"}]}, "provider"),
         ({"forward_zones": [{"name": "example.net", "provider": "powerdns"}] * 2}, "listed twice"),
-        ({"forward_zones": [{"name": "146.248.185.in-addr.arpa", "provider": "powerdns"}]}, "not a valid forward zone"),
+        ({"forward_zones": [{"name": "100.51.198.in-addr.arpa", "provider": "powerdns"}]}, "not a valid forward zone"),
         ({"forward_zones": [{"name": "example.net"}]}, "exactly 'name' and 'provider'"),
         ({"forward_ttl": 30}, "forward_ttl"),
     ],
@@ -228,3 +228,100 @@ def test_forward_config_errors(overrides, message):
 def test_no_forward_zones_means_no_fallback_requirement():
     cfg = make_config({"forward_zones": [], "fallback_domain": "anything.example.org"})
     assert cfg.forward_zones == ()
+
+
+# --------------------------------------------------------------------------- review fixes
+
+
+@pytest.mark.parametrize("provider", ["powerdns", "cloudflare"])
+def test_held_ip_keeps_its_forward_records(provider):
+    """An IP with conflicting names in NetBox keeps every record pointing at it."""
+    zone = "example.net" if provider == "powerdns" else "example.com"
+    existing_names = [f"a.{zone}", f"old.{zone}"]  # old.* isn't among the conflicting names
+    pdns = make_pdns([rrset(f"{n}.", "A", "198.51.100.1") for n in existing_names] if provider == "powerdns" else [])
+    cf = FakeCloudflare({"example.com": [
+        cf_record(n, "A", "198.51.100.1", f"r{i}") for i, n in enumerate(existing_names)
+    ] if provider == "cloudflare" else []})
+    records = [nb_ip("198.51.100.1/24", f"a.{zone}"), nb_ip("198.51.100.1/32", f"b.{zone}")]
+    assert sync(records, pdns, cf, only="forward") == 0
+    assert PDNS_FWD not in pdns.patches and cf.batches == {}
+
+
+def test_apex_is_never_managed():
+    pdns = make_pdns([rrset("example.net.", "A", "198.51.100.9")])
+    assert sync([nb_ip("198.51.100.1/24", "example.net")], pdns, only="forward") == 0
+    assert PDNS_FWD not in pdns.patches
+
+
+def test_tagged_records_outside_the_prefixes_are_not_deleted():
+    pdns = make_pdns([
+        rrset("other-deployment.example.net.", "A", "192.0.2.5"),  # not ours to delete
+        rrset("renamed.example.net.", "A", "192.0.2.6"),  # but NetBox wants this name: replace
+    ])
+    assert sync([nb_ip("198.51.100.1/24", "renamed.example.net")], pdns, only="forward") == 0
+    assert fwd_changes(pdns) == {("REPLACE", "renamed.example.net.", "A", ("198.51.100.1",))}
+
+
+def test_nested_forward_zones_most_specific_wins():
+    cfg = make_config({"forward_zones": [
+        {"name": "example.net", "provider": "powerdns"},
+        {"name": "sub.example.net", "provider": "powerdns"},
+    ]})
+    pdns = make_pdns([rrset("host.sub.example.net.", "A", "198.51.100.1")])  # left over in the parent
+    pdns.zones["sub.example.net."] = {"kind": "Native", "rrsets": []}
+    assert sync([nb_ip("198.51.100.1/24", "host.sub.example.net")], pdns, cfg=cfg, only="forward") == 0
+    assert {(r["changetype"], r["name"]) for r in pdns.patches["sub.example.net."]} == {("REPLACE", "host.sub.example.net.")}
+    assert fwd_changes(pdns) == {("DELETE", "host.sub.example.net.", "A", ())}
+
+
+def test_cloudflare_replace_stays_in_one_group():
+    cf = FakeCloudflare({"example.com": [cf_record("web.example.com", "A", "198.51.100.9", "r1")]})
+    assert sync([nb_ip("198.51.100.1/24", "web.example.com")], make_pdns(), cf, only="forward") == 0
+    [(deletes, posts)] = cf.groups["example.com"]
+    assert deletes == ["r1"] and [p["content"] for p in posts] == ["198.51.100.1"]
+
+
+def test_replace_limit_counts_ptr_and_forward_together():
+    pdns = make_pdns(
+        [rrset("a.example.net.", "A", "198.51.100.9")],
+        reverse=[ptr("1.100.51.198.in-addr.arpa.", "old.example.net.")],
+    )
+    cfg = make_config({"max_replaces": 1})
+    assert sync([nb_ip("198.51.100.1/24", "a.example.net")], pdns, cfg=cfg) == 1
+    assert pdns.patches == {}
+
+
+def test_aaaa_and_case_are_normalised_against_existing_records():
+    pdns = make_pdns([rrset("Host.Example.NET.", "AAAA", "2001:DB8:0:0::1")])
+    assert sync([nb_ip("2001:db8::1/64", "host.example.net")], pdns, only="forward") == 0
+    assert PDNS_FWD not in pdns.patches
+
+
+def test_cloudflare_mixed_tags_block_the_name():
+    cf = FakeCloudflare({"example.com": [
+        cf_record("web.example.com", "A", "198.51.100.1", "r1"),
+        cf_record("web.example.com", "A", "198.51.100.2", "r2", comment="hand-made"),
+    ]})
+    assert sync([nb_ip("198.51.100.1/24", "web.example.com")], make_pdns(), cf, only="forward") == 0
+    assert cf.batches == {}
+
+
+def test_forward_zone_kind_is_checked():
+    pdns = make_pdns()
+    pdns.zones[PDNS_FWD]["kind"] = "Slave"
+    assert sync([nb_ip("198.51.100.1/24", "a.example.net")], pdns, only="forward") == 1
+    assert PDNS_FWD not in pdns.patches
+
+
+@pytest.mark.parametrize("zone", ["in-addr.arpa", "ip6.arpa"])
+def test_bare_arpa_zones_are_not_forward_zones(zone):
+    with pytest.raises(ConfigError, match="not a valid forward zone"):
+        make_config({"forward_zones": [{"name": zone, "provider": "powerdns"}]})
+
+
+def test_held_ips_names_are_left_alone_even_when_pointing_elsewhere():
+    # b.example.net still points at its old address; .1 now claims both a and b.
+    pdns = make_pdns([rrset("b.example.net.", "A", "198.51.100.2")])
+    records = [nb_ip("198.51.100.1/24", "a.example.net"), nb_ip("198.51.100.1/32", "b.example.net")]
+    assert sync(records, pdns, only="forward") == 0
+    assert PDNS_FWD not in pdns.patches

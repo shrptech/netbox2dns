@@ -47,11 +47,14 @@ def fetch_addresses(cfg: Config, nb: pynetbox.api) -> Dict[IPNetwork, List[Addre
     return result
 
 
-def resolve_names(cfg: Config, addresses: Iterable[Address]) -> Tuple[Dict[IPAddress, str], Set[IPAddress]]:
+def resolve_names(
+    cfg: Config, addresses: Iterable[Address]
+) -> Tuple[Dict[IPAddress, str], Dict[IPAddress, Set[str]]]:
     """The DNS name (FQDN with trailing dot) for each IP, plus the IPs to leave alone.
 
     A real dns_name wins over a blank or invalid one; IPs without a usable name
-    get the generated fallback name. IPs with conflicting names are held.
+    get the generated fallback name. IPs with conflicting names are held, mapped
+    to those names, so none of their existing records are changed.
     """
     names_by_ip: Dict[IPAddress, Set[str]] = defaultdict(set)
     for addr in addresses:
@@ -63,18 +66,18 @@ def resolve_names(cfg: Config, addresses: Iterable[Address]) -> Tuple[Dict[IPAdd
             log.warning("%s: dns_name %r is not a valid domain, using generated name", addr.ip, addr.dns_name)
 
     resolved: Dict[IPAddress, str] = {}
-    held: Set[IPAddress] = set()
+    held: Dict[IPAddress, Set[str]] = {}
     for ip, names in sorted(names_by_ip.items(), key=lambda item: (item[0].version, item[0])):
         if len(names) > 1:
             log.warning("%s: NetBox has conflicting dns_names %s, leaving its records alone", ip, sorted(names))
-            held.add(ip)
+            held[ip] = set(names)
         elif names:
             resolved[ip] = next(iter(names))
         else:
             fallback = normalize_name(cfg.fallback_name(ip))
             if fallback is None:
                 log.warning("%s: generated name %s is not valid, leaving its records alone", ip, cfg.fallback_name(ip))
-                held.add(ip)
+                held[ip] = set()
             else:
                 resolved[ip] = fallback
     return resolved, held

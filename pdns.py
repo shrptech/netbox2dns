@@ -7,6 +7,15 @@ from typing import Any
 import requests
 
 
+# Zone kinds this tool may write to. Secondary (Slave/Consumer) zones are
+# overwritten by the next transfer, and Producer zones are catalogs.
+WRITABLE_ZONE_KINDS = frozenset({"native", "master", "primary"})
+
+
+def is_writable(zone: dict) -> bool:
+    return str(zone.get("kind", "")).lower() in WRITABLE_ZONE_KINDS
+
+
 class PowerDNSError(RuntimeError):
     """Raised when the PowerDNS API returns a non-2xx response."""
 

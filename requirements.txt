@@ -1,4 +1,4 @@
 pynetbox>=7.0
 pyyaml>=6.0
 requests>=2.31
-validators>=0.21
+validators>=0.35,<0.36  # domain() rules change between releases; bump deliberately

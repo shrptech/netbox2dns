@@ -7,18 +7,19 @@ For every IP address in the prefixes you configure, netbox2dns keeps:
 - a **PTR** record in the matching PowerDNS reverse zone, including RFC 2317 classless zones
 - an **A/AAAA** record in the matching forward zone, hosted in PowerDNS or Cloudflare
 
-The name comes from the address's `dns_name` in NetBox. Addresses without a valid name get a generated one, such as `static-198-51-100-7.cust.example.net`, so forward and reverse DNS always agree.
+The name comes from the address's `dns_name` in NetBox. Addresses without a valid name get a generated one, such as `static-198-51-100-7.cust.example.net`, so every address has a PTR, and usually a matching A/AAAA. The exceptions are names outside your forward zones and names it has to leave alone (see below).
 
 ## Safety first
 
 netbox2dns is built to run unattended, so it is careful about what it touches:
 
 - **Only your prefixes.** PTRs are only created, changed or deleted for addresses inside the configured prefixes. Everything else in a zone is left alone.
-- **Only its own forward records.** Every A/AAAA record it writes is tagged with the comment `managed by netbox2dns`. Untagged records are never changed or deleted. A name that holds a CNAME, or a hand-made, proxied or disabled record, is skipped with a warning.
+- **Only its own forward records.** Every A/AAAA record it writes is tagged with the comment `managed by netbox2dns`. Untagged records are never changed or deleted. A name that holds a CNAME, or a hand-made, proxied or disabled record, is skipped with a warning. The zone apex (e.g. `example.net.` itself) is never managed.
+- **Forward deletes stay inside your prefixes too.** A tagged A/AAAA record is only deleted if all its addresses are inside the configured prefixes. Removing a prefix from the config, or another deployment sharing the zone, never loses records to this run.
 - **Limits on mass changes.** If one run would delete or overwrite more records than `max_deletes` / `max_replaces`, nothing at all is applied. Every change is worked out before any is made.
 - **Empty NetBox results are refused.** If NetBox returns no addresses for a prefix, the run stops instead of deleting everything. Pass `--allow-empty` if that is expected.
 - **Unclear data is left alone.** An IP with conflicting names in NetBox, or a name shared by several IPs, keeps its existing records and is logged.
-- **One bad zone doesn't block the rest.** A zone that fails is logged, the other zones still sync, and the exit code is 1.
+- **One bad zone doesn't block the rest.** A zone that fails is logged, the other zones still sync, and the exit code is 1. The same goes for PTRs that can't be published because their reverse zone is missing or read-only. Problems that make the whole picture unreliable stop the run before anything is written: NetBox or the PowerDNS zone list can't be read, or a configured classless zone doesn't exist.
 - **Read-only zones are never written.** Secondary (slave) zones in PowerDNS are skipped.
 - **`--dry-run`** shows every planned change without making it.
 
@@ -31,6 +32,16 @@ Only NetBox IP addresses that:
 - have status `active`, `dhcp` or `slaac`
 
 Existing records for addresses that leave this scope are removed on the next run, for example when an address is set to `reserved` or `deprecated`.
+
+A `dns_name` must be a full domain name to be used. Single-label names like `host1`, names with underscores and names over 253 characters fall back to the generated name, with a warning on every run.
+
+## Things to know
+
+- **NetBox editors control DNS names.** Anyone who can set `dns_name` in NetBox can publish any name in your forward zones that doesn't exist yet, such as `www` or `autodiscover`. Existing hand-made records are protected, and the zone apex is refused, but give NetBox write access accordingly.
+- **TTL-only fixes count as replaces.** Changing `ptr_ttl` or `forward_ttl` rewrites every record with the old TTL, which counts towards `max_replaces`. Raise the limit for that run with `--max-replaces`.
+- **Nested reverse zones.** If both `51.198.in-addr.arpa.` and `100.51.198.in-addr.arpa.` exist, PTRs belong in the more specific zone, and copies left in the parent are deleted (and counted towards `max_deletes`).
+- **PowerDNS comments.** The ownership tag on forward records in PowerDNS is an rrset comment, which needs a backend that stores comments, such as the generic SQL backends.
+- **Secondaries.** PowerDNS only bumps the SOA serial on API changes if the zone has `SOA-EDIT-API` metadata set. Without it, secondaries won't pick up the changes.
 
 ## Requirements
 
@@ -132,7 +143,7 @@ Cloudflare records are always created DNS only (not proxied), so they return the
 | `--allow-empty` | Sync even if NetBox returns no addresses for a prefix |
 | `-v`, `--verbose` | Debug logging |
 
-Exit codes: `0` success, `1` a zone failed or a safety limit stopped the run, `2` invalid config.
+Exit codes: `0` success, `1` something could not be read, written or published, or a safety limit stopped the run, `2` invalid config, a bad `.env` file or a missing secret.
 
 ### First run
 
@@ -142,10 +153,10 @@ Exit codes: `0` success, `1` a zone failed or a safety limit stopped the run, `2
 
 ### Running on a schedule
 
-Run it from cron or a systemd timer, for example every 10 minutes. The `.env` next to `main.py` is picked up automatically:
+Run it from cron or a systemd timer, for example every 10 minutes. The `.env` next to `main.py` is picked up automatically. `flock -n` skips a run if the previous one is still going:
 
 ```cron
-*/10 * * * * /opt/netbox2dns/.venv/bin/python /opt/netbox2dns/main.py >> /var/log/netbox2dns.log 2>&1
+*/10 * * * * flock -n /tmp/netbox2dns.lock /opt/netbox2dns/.venv/bin/python /opt/netbox2dns/main.py >> /var/log/netbox2dns.log 2>&1
 ```
 
 With systemd you can also pass the file to the service with `EnvironmentFile=/opt/netbox2dns/.env`.

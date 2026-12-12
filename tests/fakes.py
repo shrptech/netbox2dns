@@ -19,13 +19,21 @@ class FakeNetBox:
     def __init__(self, records, honour_filter=True):
         self.records = records
         self.honour_filter = honour_filter
+        self.queries = []
         self.ipam = SimpleNamespace(ip_addresses=self)
 
-    def filter(self, parent, **_):
+    def filter(self, parent, vrf_id=None, status=None, **_):
+        # The query netbox2dns must send: global table only, syncable statuses only.
+        assert vrf_id == "null", vrf_id
+        assert sorted(status) == ["active", "dhcp", "slaac"], status
+        self.queries.append(parent)
         if not self.honour_filter:
             return list(self.records)
         net = ipaddress.ip_network(parent)
-        return [r for r in self.records if ipaddress.ip_interface(r.address).ip in net]
+        return [
+            r for r in self.records
+            if ipaddress.ip_interface(r.address).ip in net and r.vrf is None and r.status.value in status
+        ]
 
 
 class FakePowerDNS:
@@ -64,7 +72,7 @@ class FakeCloudflare:
         self.zones = zones
         self.fail = set(fail)
         self.batches = {}
-        self._next_id = 0
+        self.groups = {}
 
     def zone_id(self, name):
         name = name.rstrip(".")
@@ -75,8 +83,13 @@ class FakeCloudflare:
     def list_records(self, zone_id):
         return self.zones[zone_id[3:]]
 
-    def batch(self, zone_id, deletes, posts):
-        self.batches[zone_id[3:]] = {"deletes": list(deletes), "posts": list(posts)}
+    def batch(self, zone_id, groups):
+        groups = [(list(d), list(p)) for d, p in groups]
+        self.groups[zone_id[3:]] = groups
+        self.batches[zone_id[3:]] = {
+            "deletes": [i for d, _ in groups for i in d],
+            "posts": [p for _, posts in groups for p in posts],
+        }
 
 
 def cf_record(name, rtype, content, record_id, comment="managed by netbox2dns", proxied=False, ttl=900):

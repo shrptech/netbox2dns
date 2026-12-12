@@ -240,7 +240,7 @@ def test_secondary_zone_is_not_written():
     zones = standard_zones()
     zones[V4_ZONE]["kind"] = "Slave"
     pdns = FakePowerDNS(zones)
-    assert sync([nb_ip("198.51.100.1/24", "a.example.net")], pdns) == 0
+    assert sync([nb_ip("198.51.100.1/24", "a.example.net")], pdns) == 1  # wanted PTRs can't be published
     assert V4_ZONE not in pdns.patches
 
 
@@ -302,3 +302,68 @@ def test_invalid_dns_name_uses_fallback():
     assert changes(pdns, V4_ZONE) == {
         ("REPLACE", "7.100.51.198.in-addr.arpa.", "static-198-51-100-7.cust.example.net.")
     }
+
+
+# --------------------------------------------------------------------------- review fixes
+
+
+def test_ip_without_a_reverse_zone_fails_the_run():
+    zones = standard_zones()
+    del zones[V4_PRIVATE_ZONE]
+    pdns = FakePowerDNS(zones)
+    records = [nb_ip("10.20.0.1/16", "a.example.net"), nb_ip("198.51.100.1/24", "b.example.net")]
+    assert sync(records, pdns) == 1
+    assert V4_ZONE in pdns.patches  # the rest is still applied
+
+
+@pytest.mark.parametrize("honour_filter", [True, False], ids=["netbox-filters", "netbox-ignores-filters"])
+def test_vrf_and_status_scope_even_if_netbox_ignores_filters(honour_filter):
+    pdns = FakePowerDNS(standard_zones(v4=[ptr("1.100.51.198.in-addr.arpa.", "reserved.example.net.")]))
+    records = [
+        nb_ip("198.51.100.1/24", "reserved.example.net", status="reserved"),
+        nb_ip("198.51.100.2/24", "vrf.example.net", vrf=SimpleNamespace(id=1)),
+        nb_ip("198.51.100.3/24", "ok.example.net"),
+    ]
+    assert sync(records, pdns, honour_filter=honour_filter) == 0
+    assert changes(pdns, V4_ZONE) == {
+        ("DELETE", "1.100.51.198.in-addr.arpa.", None),
+        ("REPLACE", "3.100.51.198.in-addr.arpa.", "ok.example.net."),
+    }
+
+
+def test_slash_style_classless_zone_uses_the_escaped_zone_id():
+    zone = "64/26.113.0.203.in-addr.arpa."
+    cfg = make_config(classless_zones=[{"zone": zone, "prefix": "203.0.113.64/26"}])
+    zones = standard_zones()
+    del zones[CLASSLESS_ZONE]
+    zones[zone] = {"rrsets": []}
+    pdns = FakePowerDNS(zones)
+    assert sync([nb_ip("203.0.113.70/26", "c.example.net")], pdns, cfg=cfg) == 0
+    assert changes(pdns, zone) == {("REPLACE", "70." + zone, "c.example.net.")}
+
+
+def test_hosted_classless_parent_is_never_touched():
+    parent = "113.0.203.in-addr.arpa."
+    cname = {"name": "70." + parent, "type": "CNAME", "ttl": 900, "records": [{"content": "70." + CLASSLESS_ZONE}]}
+    stray = ptr("71." + parent, "stray.example.net.")  # inside the classless prefix, but in the parent
+    pdns = FakePowerDNS(standard_zones() | {parent: {"rrsets": [cname, stray]}})
+    assert sync([nb_ip("203.0.113.70/26", "c.example.net")], pdns) == 0
+    assert parent not in pdns.patches
+    assert CLASSLESS_ZONE in pdns.patches
+
+
+def test_ttl_only_change_is_described_clearly():
+    pdns = FakePowerDNS(standard_zones(v4=[ptr("1.100.51.198.in-addr.arpa.", "a.example.net.", ttl=3600)]))
+    from records import Change
+
+    change = Change("replace", "1.100.51.198.in-addr.arpa.", "PTR", old=("a.example.net.",), new=("a.example.net.",), old_ttl=3600, ttl=900)
+    assert change.describe() == "replace 1.100.51.198.in-addr.arpa. PTR: a.example.net., ttl 3600 -> 900"
+    mixed = Change("replace", "x.", "A", old=("1.2.3.4",), new=("1.2.3.5",), old_ttl=-1, ttl=900)
+    assert mixed.describe() == "replace x. A: 1.2.3.4 -> 1.2.3.5, ttl mixed -> 900"
+    assert sync([nb_ip("198.51.100.1/24", "a.example.net")], pdns) == 0
+    assert changes(pdns, V4_ZONE) == {("REPLACE", "1.100.51.198.in-addr.arpa.", "a.example.net.")}
+
+
+def test_overlong_names_use_the_fallback():
+    long_name = ".".join(["a" * 60] * 5) + ".example.net"  # > 253 characters
+    assert names.normalize_name(long_name) is None

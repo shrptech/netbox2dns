@@ -67,3 +67,17 @@ def test_warns_when_readable_by_others(tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger="netbox2dns"):
         load_env_file(path, {})
     assert caplog.text == ""
+
+
+def test_quoted_value_with_trailing_comment(tmp_path):
+    path = write(tmp_path, 'TOKEN="abc" # the token\nOTHER=\'x y\'   \n')
+    assert parse_env_file(path) == {"TOKEN": "abc", "OTHER": "x y"}
+
+
+@pytest.mark.parametrize(
+    "line, message",
+    [('TOKEN="abc', "unterminated quote"), ('TOKEN="abc"def', "unexpected text after the closing quote")],
+)
+def test_bad_quoting_is_an_error(tmp_path, line, message):
+    with pytest.raises(EnvFileError, match=message):
+        parse_env_file(write(tmp_path, line + "\n"))

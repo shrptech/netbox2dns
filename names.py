@@ -20,7 +20,7 @@ _HEX_NIBBLE = re.compile(r"^[0-9a-f]$")
 def normalize_name(dns_name: Optional[str]) -> Optional[str]:
     """Lowercase FQDN with trailing dot, or None if blank or not a valid ASCII domain."""
     name = (dns_name or "").strip().rstrip(".").lower()
-    if name and name.isascii() and validators.domain(name) is True:
+    if name and len(name) <= 253 and name.isascii() and validators.domain(name) is True:
         return f"{name}."
     return None
 
