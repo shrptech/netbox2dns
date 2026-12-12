@@ -1,0 +1,51 @@
+# netbox2dns configuration. Copy to config.yaml and adjust.
+# Secrets are NOT stored here: set NETBOX_TOKEN and PDNS_API_KEY in the environment,
+# plus CLOUDFLARE_API_TOKEN if any forward zone uses Cloudflare. The Cloudflare
+# token needs Zone:Read and DNS:Edit on those zones only.
+
+netbox_url: https://netbox.example.net
+pdns_url: http://localhost:8081/api/v1
+
+# Prefixes whose IP addresses get PTR records. Only PTRs for IPs inside these
+# prefixes are created, updated or deleted; everything else is left alone.
+# Only NetBox addresses in the global table (no VRF) with status active, dhcp
+# or slaac are published. Minimum size: /8 for IPv4, /16 for IPv6.
+prefixes:
+  - 10.20.0.0/16
+  - 198.51.100.0/24
+  - 2001:db8::/32
+
+# RFC 2317 classless reverse zones delegated to us. Each prefix must be inside
+# one of the prefixes above, and the zone must exist in PowerDNS. PTRs for
+# these addresses are written in the classless zone only; the /24 parent zone
+# (normally hosted upstream) is never touched.
+classless_zones: []
+#  - zone: 64-127.113.0.203.in-addr.arpa
+#    prefix: 203.0.113.64/26
+
+# Forward zones where each address also gets an A/AAAA record for its name.
+# provider is powerdns or cloudflare. Records are tagged with the comment
+# "managed by netbox2dns"; only tagged records are ever changed or deleted.
+# Names holding a CNAME or a hand-made, proxied or disabled A/AAAA are skipped,
+# and so are names shared by several addresses in NetBox. Cloudflare records are
+# always created DNS only (not proxied). Leave empty to manage PTRs only.
+forward_zones: []
+#  - name: example.com
+#    provider: cloudflare
+#  - name: example.net
+#    provider: powerdns
+
+# Used when an IP has no (valid) dns_name in NetBox:
+# 198.51.100.7 -> static-198-51-100-7.<fallback_domain>
+# When forward_zones is set, this domain must be inside one of them.
+fallback_domain: cust.example.net
+
+# TTL in seconds for records the script writes. forward_ttl must be 60-86400.
+ptr_ttl: 900
+forward_ttl: 900
+
+# Safety limits, counted across all zones and record types in one run. If a run
+# would delete or overwrite more records than this, nothing at all is applied.
+# Override per run with --max-deletes / --max-replaces.
+max_deletes: 50
+max_replaces: 50
