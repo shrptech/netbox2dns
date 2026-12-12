@@ -47,6 +47,7 @@ cd netbox2dns
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp config.example.yaml config.yaml
+cp .env.example .env && chmod 600 .env
 ```
 
 ## Configuration
@@ -89,6 +90,15 @@ max_replaces: 50
 | `PDNS_API_KEY` | always |
 | `CLOUDFLARE_API_TOKEN` | when a forward zone uses Cloudflare |
 
+The simplest way to provide them is a `.env` file next to `main.py`, which is loaded automatically:
+
+```sh
+cp .env.example .env
+chmod 600 .env
+```
+
+The file takes `KEY=value` lines (optionally `export KEY=value`, with or without quotes). Variables already set in the real environment win over the file. Use `--env-file PATH` to load a different file. `.env` is in `.gitignore`, and netbox2dns warns if other users can read it.
+
 ### Reverse zones
 
 Reverse zones are found automatically in PowerDNS; each PTR goes into the most specific zone that contains it. Prefixes don't need to be octet- or nibble-aligned.
@@ -104,8 +114,6 @@ Cloudflare records are always created DNS only (not proxied), so they return the
 ## Usage
 
 ```sh
-export NETBOX_TOKEN=... PDNS_API_KEY=... CLOUDFLARE_API_TOKEN=...
-
 # See what would change
 .venv/bin/python main.py --dry-run -v
 
@@ -116,6 +124,7 @@ export NETBOX_TOKEN=... PDNS_API_KEY=... CLOUDFLARE_API_TOKEN=...
 | Option | Effect |
 | --- | --- |
 | `-c`, `--config PATH` | Use another config file |
+| `--env-file PATH` | Load secrets from another file instead of `.env` |
 | `--dry-run` | Show changes without applying them |
 | `--only ptr` / `--only forward` | Sync only PTR or only A/AAAA records |
 | `--max-deletes N` | Override `max_deletes` for this run |
@@ -133,11 +142,13 @@ Exit codes: `0` success, `1` a zone failed or a safety limit stopped the run, `2
 
 ### Running on a schedule
 
-Run it from cron or a systemd timer, for example every 10 minutes:
+Run it from cron or a systemd timer, for example every 10 minutes. The `.env` next to `main.py` is picked up automatically:
 
 ```cron
-*/10 * * * * cd /opt/netbox2dns && . ./env && .venv/bin/python main.py >> /var/log/netbox2dns.log 2>&1
+*/10 * * * * /opt/netbox2dns/.venv/bin/python /opt/netbox2dns/main.py >> /var/log/netbox2dns.log 2>&1
 ```
+
+With systemd you can also pass the file to the service with `EnvironmentFile=/opt/netbox2dns/.env`.
 
 ## Development
 
@@ -151,6 +162,7 @@ The tests use fake NetBox, PowerDNS and Cloudflare clients and need no network a
 | Module | Purpose |
 | --- | --- |
 | `main.py` | Command line and the run: plan, check limits, apply |
+| `envfile.py` | Loading secrets from `.env` |
 | `config.py` | Loading and validating `config.yaml` |
 | `netbox.py` | Fetching addresses and choosing each address's name |
 | `ptr.py` | PTR records in reverse and classless zones |

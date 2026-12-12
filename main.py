@@ -8,7 +8,8 @@ Only addresses in NetBox's global table (no VRF) with status active, dhcp or
 slaac get records. Settings come from a YAML config file; see
 config.example.yaml.
 
-Secrets come from the environment:
+Secrets come from the environment, or from a .env file next to the script
+(variables already set in the environment win):
     NETBOX_TOKEN          (required)
     PDNS_API_KEY          (required)
     CLOUDFLARE_API_TOKEN  (required when a forward zone uses Cloudflare)
@@ -31,6 +32,7 @@ import requests
 
 from cloudflare_client import Cloudflare, CloudflareError
 from config import Config, ConfigError
+from envfile import EnvFileError, load_env_file
 from forward import plan_forward
 from netbox import fetch_addresses, resolve_names
 from pdns import PowerDNS, PowerDNSError
@@ -40,6 +42,7 @@ from records import ZonePlan
 log = logging.getLogger("netbox2dns")
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "config.yaml"
+DEFAULT_ENV_FILE = Path(__file__).resolve().parent / ".env"
 HTTP_TIMEOUT = 30
 API_ERRORS = (PowerDNSError, CloudflareError, requests.RequestException, pynetbox.RequestError)
 
@@ -160,6 +163,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "-c", "--config", type=Path, default=DEFAULT_CONFIG, help="YAML config file (default: %(default)s)"
     )
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        help=f"file with secrets as KEY=value lines (default: {DEFAULT_ENV_FILE}, if it exists)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="show changes without applying them")
     parser.add_argument("--only", choices=("ptr", "forward"), help="sync only PTR or only A/AAAA records")
     parser.add_argument("--max-deletes", type=non_negative_int, help="max deletions in one run (overrides the config)")
@@ -182,6 +190,15 @@ def main() -> int:
     except ConfigError as exc:
         log.error("config: %s", exc)
         return 2
+
+    env_file = args.env_file or DEFAULT_ENV_FILE
+    if args.env_file or env_file.exists():
+        try:
+            added = load_env_file(env_file)
+        except EnvFileError as exc:
+            log.error("env file: %s", exc)
+            return 2
+        log.debug("loaded %d variables from %s", added, env_file)
 
     nb = pynetbox.api(cfg.netbox_url, token=require_env("NETBOX_TOKEN"))
     nb.http_session = TimeoutSession()
