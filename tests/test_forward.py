@@ -325,3 +325,43 @@ def test_held_ips_names_are_left_alone_even_when_pointing_elsewhere():
     records = [nb_ip("198.51.100.1/24", "a.example.net"), nb_ip("198.51.100.1/32", "b.example.net")]
     assert sync(records, pdns, only="forward") == 0
     assert PDNS_FWD not in pdns.patches
+
+
+# --------------------------------------------------------------------------- forward_skip_tags
+
+
+def test_skip_tag_gives_ptr_but_no_forward_record(caplog):
+    pdns = make_pdns([rrset("old.example.net.", "A", "198.51.100.2")])
+    cfg = make_config({"forward_skip_tags": ["Convoy"]})
+    records = [
+        nb_ip("198.51.100.1/24", "keep.example.net"),
+        nb_ip("198.51.100.2/24", "old.example.net", tags=["Convoy"]),
+        nb_ip("198.51.100.3/24", "", tags=["convoy"]),
+        nb_ip("198.51.100.4/24", "outside.example.org", tags=["Convoy"]),
+    ]
+    assert sync(records, pdns, cfg=cfg) == 0
+    assert fwd_changes(pdns) == {
+        ("REPLACE", "keep.example.net.", "A", ("198.51.100.1",)),
+        ("DELETE", "old.example.net.", "A", ()),
+    }
+    ptr_names = {r["name"] for r in pdns.patches[V4_ZONE] if r["changetype"] == "REPLACE"}
+    assert {"2.100.51.198.in-addr.arpa.", "3.100.51.198.in-addr.arpa.", "4.100.51.198.in-addr.arpa."} <= ptr_names
+    warned = [r.getMessage() for r in caplog.records if r.levelname == "WARNING" and "tagged" in r.getMessage()]
+    assert len(warned) == 2
+    assert any("old.example.net." in m for m in warned)
+    assert any("static-198-51-100-3.cust.example.net." in m for m in warned)
+    assert not any("outside.example.org" in m for m in warned)
+
+
+def test_skip_tag_matches_slug_and_tagged_cloudflare_name_gets_nothing():
+    cf = FakeCloudflare({"example.com": []})
+    cfg = make_config({"forward_skip_tags": ["no-dns"]})
+    records = [nb_ip("198.51.100.1/24", "host.example.com", tags=["No DNS"])]
+    assert sync(records, make_pdns(), cf=cf, cfg=cfg) == 0
+    assert not cf.batches
+
+
+@pytest.mark.parametrize("value", [[""], [1], "convoy"])
+def test_skip_tags_must_be_a_list_of_names(value):
+    with pytest.raises(ConfigError, match="forward_skip_tags"):
+        make_config({"forward_skip_tags": value})

@@ -35,6 +35,12 @@ forward_zones: []
 #  - name: example.net
 #    provider: powerdns
 
+# NetBox tags (name or slug, case ignored) whose addresses get no A/AAAA record,
+# only a PTR. Each skipped address is logged as a warning. Earlier records the
+# script made for those addresses are deleted.
+forward_skip_tags: []
+#  - no-dns
+
 # Used when an IP has no (valid) dns_name in NetBox:
 # 198.51.100.7 -> static-198-51-100-7.<fallback_domain>
 # When forward_zones is set, this domain must be inside one of them.

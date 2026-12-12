@@ -8,7 +8,7 @@ import sys
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import FrozenSet, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import validators
@@ -120,6 +120,15 @@ def _classless_zones(raw: dict, prefixes: List[IPNetwork]) -> Tuple[ClasslessZon
     return tuple(result)
 
 
+def _tag_list(raw: dict, key: str) -> FrozenSet[str]:
+    tags = set()
+    for item in _list(raw, key):
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError(f"'{key}' must be a list of tag names or slugs, got {item!r}")
+        tags.add(item.strip().lower())
+    return frozenset(tags)
+
+
 def _forward_zones(raw: dict) -> Tuple[ForwardZone, ...]:
     result: List[ForwardZone] = []
     for entry in _list(raw, "forward_zones"):
@@ -145,6 +154,7 @@ class Config:
     fallback_domain: str
     classless_zones: Tuple[ClasslessZone, ...] = ()
     forward_zones: Tuple[ForwardZone, ...] = ()
+    forward_skip_tags: FrozenSet[str] = frozenset()
     ptr_ttl: int = 900
     forward_ttl: int = 900
     max_deletes: int = 50
@@ -194,6 +204,7 @@ class Config:
             fallback_domain=fallback_domain,
             classless_zones=_classless_zones(raw, prefixes),
             forward_zones=forward_zones,
+            forward_skip_tags=_tag_list(raw, "forward_skip_tags"),
             ptr_ttl=_int(raw, "ptr_ttl", cls.ptr_ttl, 1, MAX_TTL),
             # 60-86400 is what Cloudflare accepts below Enterprise.
             forward_ttl=_int(raw, "forward_ttl", cls.forward_ttl, 60, 86400),

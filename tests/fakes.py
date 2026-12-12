@@ -7,8 +7,14 @@ from cloudflare_client import CloudflareError
 from pdns import PowerDNSError
 
 
-def nb_ip(address, dns_name="", status="active", vrf=None):
-    return SimpleNamespace(address=address, dns_name=dns_name, status=SimpleNamespace(value=status), vrf=vrf)
+def nb_ip(address, dns_name="", status="active", vrf=None, tags=()):
+    return SimpleNamespace(
+        address=address,
+        dns_name=dns_name,
+        status=SimpleNamespace(value=status),
+        vrf=vrf,
+        tags=[SimpleNamespace(name=t, slug=t.lower().replace(" ", "-")) for t in tags],
+    )
 
 
 def ptr(name, content, ttl=900, disabled=False):

@@ -35,7 +35,7 @@ from cloudflare_client import Cloudflare, CloudflareError
 from config import Config, ConfigError
 from envfile import EnvFileError, load_env_file
 from forward import plan_forward
-from netbox import fetch_addresses, resolve_names
+from netbox import fetch_addresses, resolve_names, skip_tagged
 from pdns import PowerDNS, PowerDNSError
 from ptr import missing_classless_zones, plan_ptr
 from records import ZonePlan
@@ -90,7 +90,8 @@ def run(cfg: Config, nb: pynetbox.api, pdns: PowerDNS, opts: Options, cf: Option
         )
         return 1
 
-    resolved, held_ips = resolve_names(cfg, chain.from_iterable(addresses.values()))
+    all_addresses = list(chain.from_iterable(addresses.values()))
+    resolved, held_ips = resolve_names(cfg, all_addresses)
 
     plans: List[ZonePlan] = []
     failed = False
@@ -99,7 +100,8 @@ def run(cfg: Config, nb: pynetbox.api, pdns: PowerDNS, opts: Options, cf: Option
         plans += ptr_plans
         failed |= ptr_failed
     if do_forward:
-        fwd_plans, fwd_failed = plan_forward(cfg, pdns, pdns_zones, cf, resolved, held_ips, API_ERRORS)
+        fwd_resolved = skip_tagged(cfg, all_addresses, resolved)
+        fwd_plans, fwd_failed = plan_forward(cfg, pdns, pdns_zones, cf, fwd_resolved, held_ips, API_ERRORS)
         plans += fwd_plans
         failed |= fwd_failed
 

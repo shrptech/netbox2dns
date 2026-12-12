@@ -6,12 +6,12 @@ import ipaddress
 import logging
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 
 import pynetbox
 
 from config import Config
-from names import IPAddress, IPNetwork, normalize_name
+from names import IPAddress, IPNetwork, find_zone, normalize_name
 
 log = logging.getLogger("netbox2dns")
 
@@ -22,11 +22,23 @@ SYNC_STATUSES = ("active", "dhcp", "slaac")
 class Address:
     ip: IPAddress
     dns_name: Optional[str]
+    tags: FrozenSet[str] = frozenset()
 
 
 def _status(record: object) -> Optional[str]:
     status = getattr(record, "status", None)
     return getattr(status, "value", status)
+
+
+def _tags(record: object) -> FrozenSet[str]:
+    """Lowercased names and slugs of a NetBox record's tags."""
+    result = set()
+    for tag in getattr(record, "tags", None) or []:
+        for field in ("name", "slug"):
+            value = tag.get(field) if isinstance(tag, dict) else getattr(tag, field, None)
+            if isinstance(value, str) and value.strip():
+                result.add(value.strip().lower())
+    return frozenset(result)
 
 
 def fetch_addresses(cfg: Config, nb: pynetbox.api) -> Dict[IPNetwork, List[Address]]:
@@ -42,7 +54,7 @@ def fetch_addresses(cfg: Config, nb: pynetbox.api) -> Dict[IPNetwork, List[Addre
             if ip not in prefix or getattr(record, "vrf", None) is not None or _status(record) not in SYNC_STATUSES:
                 log.debug("%s: outside the sync scope, ignoring", ip)
                 continue
-            found.append(Address(ip, record.dns_name))
+            found.append(Address(ip, record.dns_name, _tags(record)))
         result[prefix] = found
     return result
 
@@ -81,3 +93,26 @@ def resolve_names(
             else:
                 resolved[ip] = fallback
     return resolved, held
+
+
+def skip_tagged(
+    cfg: Config, addresses: Iterable[Address], resolved: Dict[IPAddress, str]
+) -> Dict[IPAddress, str]:
+    """`resolved` without the IPs that carry one of cfg.forward_skip_tags.
+
+    Only IPs whose name is inside a forward zone are warned about; the others
+    would get no A/AAAA record anyway.
+    """
+    if not cfg.forward_skip_tags:
+        return resolved
+    skip: Dict[IPAddress, Set[str]] = defaultdict(set)
+    for addr in addresses:
+        matched = addr.tags.intersection(cfg.forward_skip_tags)
+        if matched and addr.ip in resolved:
+            skip[addr.ip].update(matched)
+    zone_names = [z.name for z in cfg.forward_zones]
+    for ip in sorted(skip, key=lambda ip: (ip.version, ip)):
+        if find_zone(resolved[ip], zone_names) is None:
+            continue
+        log.warning("%s: tagged %s in NetBox, no A/AAAA record for %s", ip, ", ".join(sorted(skip[ip])), resolved[ip])
+    return {ip: name for ip, name in resolved.items() if ip not in skip}
