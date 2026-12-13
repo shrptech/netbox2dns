@@ -86,7 +86,7 @@ forward_zones:
   - name: example.net
     provider: powerdns
 
-# Addresses with any of these NetBox tags get a PTR but no A/AAAA.
+# Addresses with any of these NetBox tags get a PTR, but no A/AAAA for their dns_name.
 forward_skip_tags:
   - no-dns
 
@@ -124,7 +124,7 @@ For RFC 2317 classless zones, list each zone with its prefix under `classless_zo
 
 Each forward zone names its provider, `powerdns` or `cloudflare`. A name gets an A/AAAA record only if it falls inside one of the listed zones; the most specific zone wins. When `forward_zones` is set, `fallback_domain` must be inside one of them, so generated names resolve both ways.
 
-Addresses carrying a tag listed in `forward_skip_tags` (matched against the tag's name or slug, case ignored) get no A/AAAA record; each one is logged as a warning, and they still get their PTR. A record the script made earlier for such an address is deleted.
+Addresses carrying a tag listed in `forward_skip_tags` (matched against the tag's name or slug, case ignored) get no A/AAAA record for their `dns_name`; each one is logged as a warning, and they still get their PTR. Tagged addresses without a `dns_name` still get an A/AAAA record for their generated fallback name. A record the script made earlier for such an address is deleted.
 
 Cloudflare records are always created DNS only (not proxied), so they return the real address and match the PTR.
 

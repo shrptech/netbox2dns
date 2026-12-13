@@ -343,13 +343,14 @@ def test_skip_tag_gives_ptr_but_no_forward_record(caplog):
     assert fwd_changes(pdns) == {
         ("REPLACE", "keep.example.net.", "A", ("198.51.100.1",)),
         ("DELETE", "old.example.net.", "A", ()),
+        # A generated name is still published even when tagged.
+        ("REPLACE", "static-198-51-100-3.cust.example.net.", "A", ("198.51.100.3",)),
     }
     ptr_names = {r["name"] for r in pdns.patches[V4_ZONE] if r["changetype"] == "REPLACE"}
     assert {"2.100.51.198.in-addr.arpa.", "3.100.51.198.in-addr.arpa.", "4.100.51.198.in-addr.arpa."} <= ptr_names
     warned = [r.getMessage() for r in caplog.records if r.levelname == "WARNING" and "tagged" in r.getMessage()]
-    assert len(warned) == 2
-    assert any("old.example.net." in m for m in warned)
-    assert any("static-198-51-100-3.cust.example.net." in m for m in warned)
+    assert len(warned) == 1
+    assert "old.example.net." in warned[0]
     assert not any("outside.example.org" in m for m in warned)
 
 

@@ -100,6 +100,8 @@ def skip_tagged(
 ) -> Dict[IPAddress, str]:
     """`resolved` without the IPs that carry one of cfg.forward_skip_tags.
 
+    IPs using the generated fallback name are kept: that name is ours to publish.
+
     Only IPs whose name is inside a forward zone are warned about; the others
     would get no A/AAAA record anyway.
     """
@@ -108,7 +110,8 @@ def skip_tagged(
     skip: Dict[IPAddress, Set[str]] = defaultdict(set)
     for addr in addresses:
         matched = addr.tags.intersection(cfg.forward_skip_tags)
-        if matched and addr.ip in resolved:
+        # Generated (fallback) names are fine to publish; only real dns_names are skipped.
+        if matched and addr.ip in resolved and resolved[addr.ip] != normalize_name(cfg.fallback_name(addr.ip)):
             skip[addr.ip].update(matched)
     zone_names = [z.name for z in cfg.forward_zones]
     for ip in sorted(skip, key=lambda ip: (ip.version, ip)):
